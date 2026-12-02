@@ -1,360 +1,104 @@
-﻿using System.Collections.Generic;
+﻿using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Xml.Linq;
 using Sitecore.Configuration;
+using Sitecore.ContentSearch.SolrProvider.Abstractions;
 using Sitecore.ContentSearch.SolrProvider.Pipelines.PopulateSolrSchema;
 using Sitecore.Diagnostics;
 using SolrNet.Schema;
 
 namespace SmartSolrSchema.Pipelines.SolrProvider
 {
-    public class PopulateSolrSchemaHelper : ISchemaPopulateHelper
+    /// <summary>
+    /// Sitecore 10.5 (Solr 10) schema populate helper.
+    /// Builds on Sitecore's own <see cref="SchemaPopulateHelper"/> so all Sitecore 10.5 schema changes
+    /// (SortableTextField types, language field type replacement, built-in language fields) are kept, and only adds:
+    /// <list type="bullet">
+    /// <item><c>*_t_{iso}</c> dynamic fields for languages defined in the master database that Sitecore does not cover.</item>
+    /// <item><c>*_tdts</c> sortable date dynamic field (indexed, not stored) used by <c>DateTimeSortable.config</c>.</item>
+    /// </list>
+    /// </summary>
+    public class PopulateSolrSchemaHelper : SchemaPopulateHelper
     {
-        private readonly SolrSchema solrSchema;
+        // Same fallback Sitecore 10.5 uses for language fields without a language specific field type.
+        private const string FallbackLanguageFieldType = "text_gen_sort";
+        private const string LanguagesPath = "/sitecore/system/Languages";
 
         public PopulateSolrSchemaHelper(SolrSchema solrSchema)
+            : base(solrSchema)
         {
-            Assert.ArgumentNotNull(solrSchema, "solrSchema");
-            this.solrSchema = solrSchema;
         }
 
-        public virtual IEnumerable<XElement> GetAllFields()
+        protected override IEnumerable<XElement> GetAddFields()
         {
-            var addFields = GetAddFields().Where(x => x != null).ToList();
-            var langSpecific = GetAddFieldsLangSpecific(addFields);
-            return from o in GetRemoveFields().Union(addFields).Union(langSpecific)
-                   where o != null
-                   select o;
-        }
+            var fields = base.GetAddFields().Where(field => field != null).ToList();
+            var existingNames = new HashSet<string>(
+                fields.Select(field => field.Element("name")?.Value).Where(name => !string.IsNullOrEmpty(name)),
+                StringComparer.OrdinalIgnoreCase);
 
-        public virtual IEnumerable<XElement> GetAllFieldTypes()
-        {
-            return from o in GetReplaceFields().Union(GetAddFieldTypes())
-                   where o != null
-                   select o;
-        }
-
-        protected virtual bool TypeExists(string type)
-        {
-            return solrSchema.FindSolrFieldTypeByName(type) != null;
-        }
-
-        protected XElement CreateField(string name, string type, bool required, bool indexed, bool stored, bool multiValued, bool omitNorms, bool termVectors, bool termPositions, bool termOffsets, string defaultValue = null, bool isDynamic = false)
-        {
-            if (!TypeExists(type))
+            foreach (var field in GetAdditionalFields())
             {
-                return null;
-            }
-
-            string expandedName = isDynamic ? "add-dynamic-field" : "add-field";
-            XElement xElement = new XElement(expandedName);
-            xElement.Add(new XElement("name", name));
-            xElement.Add(new XElement("type", type));
-            xElement.Add(new XElement("indexed", indexed.ToString().ToLowerInvariant()));
-            xElement.Add(new XElement("stored", stored.ToString().ToLowerInvariant()));
-            if (required)
-            {
-                xElement.Add(new XElement("required", true));
-            }
-
-            if (multiValued)
-            {
-                xElement.Add(new XElement("multiValued", true));
-            }
-
-            if (omitNorms)
-            {
-                xElement.Add(new XElement("omitNorms", true));
-            }
-
-            if (termVectors)
-            {
-                xElement.Add(new XElement("termVectors", true));
-            }
-
-            if (termPositions)
-            {
-                xElement.Add(new XElement("termPositions", true));
-            }
-
-            if (termOffsets)
-            {
-                xElement.Add(new XElement("termOffsets", true));
-            }
-
-            if (!string.IsNullOrEmpty(defaultValue))
-            {
-                xElement.Add(new XElement("default", defaultValue));
-            }
-
-            return xElement;
-        }
-
-        protected XElement CreateFieldType(string name, string @class, IDictionary<string, string> properties)
-        {
-            XElement xElement = new XElement(TypeExists(name) ? "replace-field-type" : "add-field-type");
-            xElement.Add(new XElement("name", name));
-            xElement.Add(new XElement("class", @class));
-            foreach (KeyValuePair<string, string> property in properties)
-            {
-                xElement.Add(new XElement(property.Key, property.Value));
-            }
-
-            return xElement;
-        }
-
-        private static XElement GetRemoveField(string name, bool isDynamicField = false)
-        {
-            Assert.ArgumentNotNull(name, "name");
-            XElement xElement = new XElement(isDynamicField ? "delete-dynamic-field" : "delete-field");
-            xElement.Add(new XElement("name", name));
-            return xElement;
-        }
-
-        private static XElement GetRemoveCopyField(string source, string destination)
-        {
-            Assert.ArgumentNotNull(source, "source");
-            Assert.ArgumentNotNull(destination, "destination");
-            XElement xElement = new XElement("delete-copy-field");
-            xElement.Add(new XElement("source", source));
-            xElement.Add(new XElement("dest", destination));
-            return xElement;
-        }
-
-        private IEnumerable<XElement> GetRemoveFields()
-        {
-            foreach (SolrNet.Schema.SolrCopyField solrCopyField in solrSchema.SolrCopyFields)
-            {
-                yield return GetRemoveCopyField(solrCopyField.Source, solrCopyField.Destination);
-            }
-
-            foreach (SolrDynamicField solrDynamicField in solrSchema.SolrDynamicFields)
-            {
-                yield return GetRemoveField(solrDynamicField.Name, isDynamicField: true);
-            }
-
-            foreach (SolrField solrField in solrSchema.SolrFields)
-            {
-                yield return GetRemoveField(solrField.Name);
-            }
-        }
-
-        private IEnumerable<XElement> GetAddFieldTypes()
-        {
-            yield return CreateFieldType("random", "solr.RandomSortField", new Dictionary<string, string>
-            {
+                var name = field?.Element("name")?.Value;
+                if (string.IsNullOrEmpty(name) || !existingNames.Add(name))
                 {
-                    "indexed",
-                    "true"
+                    continue;
                 }
-            });
-            yield return CreateFieldType("ignored", "solr.StrField", new Dictionary<string, string>
+
+                fields.Add(field);
+                Log.Info($"SmartSolrSchema: adding dynamic field '{name}' ({field.Element("type")?.Value}) to schema", this);
+            }
+
+            return fields;
+        }
+
+        protected virtual IEnumerable<XElement> GetAdditionalFields()
+        {
+            // Date field that can be sorted reliably (indexed, not stored).
+            yield return CreateField("*_tdts", "pdate", required: false, indexed: true, stored: false, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, defaultValue: null, isDynamic: true);
+
+            foreach (var iso in GetDefinedLanguageIsoCodes())
             {
+                var fieldType = TypeExists($"text_{iso}") ? $"text_{iso}" : FallbackLanguageFieldType;
+                var field = CreateField($"*_t_{iso}", fieldType, required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, defaultValue: null, isDynamic: true);
+                if (field != null)
                 {
-                    "indexed",
-                    "false"
-                },
-                {
-                    "stored",
-                    "false"
-                },
-                {
-                    "docValues",
-                    "false"
-                },
-                {
-                    "multiValued",
-                    "true"
+                    yield return field;
                 }
-            });
-        }
-        
-        private IEnumerable<XElement> GetAddFields()
-        {
-            yield return CreateField("_content", "text_general", required: false, indexed: true, stored: false, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("_database", "lowercase", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("_path", "string", required: false, indexed: true, stored: true, multiValued: true, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("_uniqueid", "string", required: true, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("_datasource", "lowercase", required: true, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("_parent", "string", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("_name", "text_general", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("_displayname", "text_general", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("_language", "string", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("_creator", "lowercase", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("_editor", "lowercase", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("_created", "pdate", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("_updated", "pdate", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("_hidden", "boolean", required: false, indexed: true, stored: false, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("_template", "lowercase", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("_templatename", "lowercase", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("_templates", "string", required: false, indexed: true, stored: true, multiValued: true, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("_icon", "lowercase", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("_links", "lowercase", required: false, indexed: true, stored: true, multiValued: true, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("_tags", "lowercase", required: false, indexed: true, stored: true, multiValued: true, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("_group", "string", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("_indexname", "lowercase", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("_latestversion", "boolean", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("_indextimestamp", "pdate", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, "NOW");
-            yield return CreateField("_fullpath", "lowercase", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("_isclone", "boolean", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("_version", "string", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("_hash", "string", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("__semantics", "string", required: false, indexed: true, stored: true, multiValued: true, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("__boost", "pfloat", required: false, indexed: true, stored: true, multiValued: false, omitNorms: true, termVectors: false, termPositions: false, termOffsets: false, "0");
-            yield return CreateReadAccessField();
-            yield return CreateField("lock", "boolean", required: false, indexed: true, stored: false, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("__bucketable", "boolean", required: false, indexed: true, stored: false, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("__workflow_state", "string", required: false, indexed: true, stored: false, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("__is_bucket", "boolean", required: false, indexed: true, stored: false, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("is_displayed_in_search_results", "boolean", required: false, indexed: true, stored: false, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("text", "text_general", required: false, indexed: true, stored: false, multiValued: true, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("text_rev", "text_general_rev", required: false, indexed: true, stored: false, multiValued: true, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("alphaNameSort", "alphaOnlySort", required: false, indexed: true, stored: false, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("__hidden", "boolean", required: false, indexed: true, stored: false, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("_version_", "plong", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            yield return CreateField("*_t", "text_general", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_t_en", "text_en", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_t_ar", "text_ar", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_t_bg", "text_bg", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_t_ca", "text_ca", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_t_cs", "text_cz", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_t_da", "text_da", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_t_de", "text_de", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_t_el", "text_el", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_t_es", "text_es", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_t_eu", "text_eu", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_t_fa", "text_fa", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_t_fi", "text_fi", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_t_fr", "text_fr", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_t_ga", "text_ga", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_t_gl", "text_gl", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_t_hi", "text_hi", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_t_hu", "text_hu", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_t_hy", "text_hy", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_t_id", "text_id", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_t_it", "text_it", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_t_ja", "text_ja", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_t_lv", "text_lv", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_t_nl", "text_nl", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_t_nb", "text_no", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_t_pt", "text_pt", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_t_ro", "text_ro", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_t_ru", "text_ru", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_t_sv", "text_sv", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_t_th", "text_th", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_t_tr", "text_tr", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_i", "pint", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_s", "string", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_sm", "string", required: false, indexed: true, stored: true, multiValued: true, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_ls", "lowercase", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_lsm", "lowercase", required: false, indexed: true, stored: true, multiValued: true, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_im", "pint", required: false, indexed: true, stored: true, multiValued: true, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_txm", "text_general", required: false, indexed: true, stored: true, multiValued: true, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_b", "boolean", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_dt", "pdate", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_p", "location", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_ti", "pint", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_tl", "plong", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_tf", "pfloat", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_td", "pdouble", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_tdt", "pdate", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_tdts", "pdate", required: false, indexed: true, stored: false, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_tdtm", "pdate", required: false, indexed: true, stored: true, multiValued: true, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_pi", "pint", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_c", "currency", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_ignored", "ignored", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_random", "random", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-            yield return CreateField("*_rpt", "location_rpt", required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-        }
-
-        private List<XElement> GetAddFieldsLangSpecific(List<XElement> addFields)
-        {
-            var langs = Factory.GetDatabase("master")
-                .GetItem("/sitecore/system/Languages")
-                .Children
-                .Select(x => x["Iso"])
-                .Where(x => !string.IsNullOrEmpty(x))
-                .Select(x => $"*_t_{x}")
-                .ToList()
-                .Distinct();
-            var addFieldsLangs = addFields
-                .Select(x => x.Element("name")?.Value)
-                .Where(x => !string.IsNullOrEmpty(x))
-                .ToList();
-            var toAdd = langs
-                .Where(x => !addFieldsLangs.Contains(x))
-                .ToList();
-            var result = new List<XElement>();
-            foreach (var fieldname in toAdd)
-            {
-                var lang = fieldname.Replace("*_t_", "");
-                result.Add(CreateDynamicFieldWithFallbackFieldType(fieldname, $"text_{lang}"));
-                Sitecore.Diagnostics.Log.Info($"SmartSolrSchema: adding custom defined language to schema {lang}", this);
             }
-            return result;
         }
 
-        private XElement CreateReadAccessField()
+        protected virtual IEnumerable<string> GetDefinedLanguageIsoCodes()
         {
-            XElement xElement = CreateField("_readaccess", "lowercase", required: false, indexed: true, stored: false, multiValued: true, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false);
-            xElement.Add(new XElement("docValues", false));
-            return xElement;
-        }
-
-        private XElement CreateDynamicFieldWithFallbackFieldType(string fieldName, string fieldType, string fallbackFieldType = "text_general")
-        {
-            Assert.ArgumentNotNull(fieldName, "fieldName");
-            Assert.ArgumentNotNull(fieldType, "fieldType");
-            string type = TypeExists(fieldType) ? fieldType : fallbackFieldType;
-            return CreateField(fieldName, type, required: false, indexed: true, stored: true, multiValued: false, omitNorms: false, termVectors: false, termPositions: false, termOffsets: false, null, isDynamic: true);
-        }
-
-        private IEnumerable<XElement> GetReplaceFields()
-        {
-            yield return GetReplaceTextGeneralFieldType();
-        }
-
-        private XElement GetReplaceTextGeneralFieldType()
-        {
-            SolrFieldType solrFieldType = solrSchema.SolrFieldTypes.Find((SolrFieldType f) => f.Name == "text_general");
-            if (solrFieldType == null)
+            // Populate Solr Managed Schema runs on CM; master may not exist on other roles.
+            var master = Factory.GetDatabase("master", false);
+            var languagesRoot = master?.GetItem(LanguagesPath);
+            if (languagesRoot == null)
             {
-                return null;
+                Log.Warn($"SmartSolrSchema: '{LanguagesPath}' not found in master database. Custom language fields are not added.", this);
+                return Enumerable.Empty<string>();
             }
 
-            XElement xElement = new XElement("replace-field-type");
-            xElement.Add(new XElement("name", solrFieldType.Name));
-            xElement.Add(new XElement("class", solrFieldType.Type));
-            xElement.Add(new XElement("positionIncrementGap", "100"));
-            xElement.Add(new XElement("multiValued", "false"));
-            XElement xElement2 = new XElement("indexAnalyzer");
-            xElement2.Add(new XElement("tokenizer", new XElement("class", "solr.StandardTokenizerFactory")));
-            xElement2.Add(new XElement("filters", new XElement("class", "solr.StopFilterFactory"), new XElement("ignoreCase", "true"), new XElement("words", "stopwords.txt")));
-            xElement2.Add(new XElement("filters", new XElement("class", "solr.LowerCaseFilterFactory")));
-            xElement.Add(xElement2);
-            XElement xElement3 = new XElement("queryAnalyzer");
-            xElement3.Add(new XElement("tokenizer", new XElement("class", "solr.StandardTokenizerFactory")));
-            xElement3.Add(new XElement("filters", new XElement("class", "solr.StopFilterFactory"), new XElement("ignoreCase", "true"), new XElement("words", "stopwords.txt")));
-            xElement3.Add(new XElement("filters", new XElement("class", "solr.SynonymFilterFactory"), new XElement("synonyms", "synonyms.txt"), new XElement("ignoreCase", "true"), new XElement("expand", "true")));
-            xElement3.Add(new XElement("filters", new XElement("class", "solr.LowerCaseFilterFactory")));
-            xElement.Add(xElement3);
-            return xElement;
+            return languagesRoot.Children
+                .Select(language => language["Iso"])
+                .Where(iso => !string.IsNullOrWhiteSpace(iso))
+                .Select(iso => iso.Trim().ToLowerInvariant())
+                .Distinct()
+                .ToList();
         }
     }
 
-#if NET48
-
-    public class DefaultPopulateHelperFactory : Sitecore.ContentSearch.SolrProvider.Abstractions.IPopulateHelperFactory
+    /// <summary>
+    /// Populate helper factory configured in <c>App_Config/Modules/SmartSolrSchema/PopulateSolrSchema.config</c>.
+    /// Sitecore 10.5 <c>PopulateFields</c> uses a configured <see cref="IPopulateHelperFactory"/> unless it is Sitecore's own
+    /// <c>DefaultPopulateHelperFactory</c>.
+    /// </summary>
+    public class DefaultPopulateHelperFactory : IPopulateHelperFactory
     {
-        public ISchemaPopulateHelper GetPopulateHelper(SolrSchema solrSchema) => new PopulateSolrSchemaHelper(solrSchema);
+        public ISchemaPopulateHelper GetPopulateHelper(SolrSchema solrSchema)
+        {
+            Assert.ArgumentNotNull(solrSchema, nameof(solrSchema));
+            return new PopulateSolrSchemaHelper(solrSchema);
+        }
     }
-
-#else
-
-    public class PopulateFields : Sitecore.ContentSearch.SolrProvider.Pipelines.PopulateSolrSchema.PopulateFields
-    {
-        protected override ISchemaPopulateHelper GetHelper(SolrSchema solrSchema) => new PopulateSolrSchemaHelper(solrSchema);
-    }
-
-#endif
 }

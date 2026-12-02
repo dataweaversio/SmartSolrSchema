@@ -31,9 +31,37 @@ I have made this easier for you by automatically adding a `*_tdts` dynamic field
 
 ## Sitecore Version Support
 
-* Sitecore 10.1.x and later - Supported - Use the [SmartSolrSchema.SC101](https://www.nuget.org/packages/SmartSolrSchema.SC101) nuget package
-* Sitecore 9.1.x to 10.0.x  - Supported - Use the [SmartSolrSchema.SC91-100](https://www.nuget.org/packages/SmartSolrSchema.SC91-100) nuget package
+* Sitecore 10.5.x (Solr 10) - Supported - Use the `SmartSolrSchema.SC105` nuget package (version 2.x, current `main`)
+* Sitecore 10.1.x to 10.4.x - Use the [SmartSolrSchema.SC101](https://www.nuget.org/packages/SmartSolrSchema.SC101) nuget package (1.x, no longer updated).
+  Note: Sitecore 10.4.1 with Solr 9.8 introduced `SortableTextField` types that SC101 does not create; sorting on text fields is affected there too.
+* Sitecore 9.1.x to 10.0.x  - Use the [SmartSolrSchema.SC91-100](https://www.nuget.org/packages/SmartSolrSchema.SC91-100) nuget package (no longer updated)
 * Sitecore 9.x and earlier  - Not Supported
+
+> **Do not use `SmartSolrSchema.SC101` on Sitecore 10.5.** It loads, but it replaces the whole Sitecore schema with the
+> 10.1 one, so the Solr 10 `SortableTextField` types (`text_gen_sort`, `lowercase_sort`) are never created and sorting on
+> `_name`, `_displayname`, `_template`, `*_t` and similar fields fails on Solr 10.
+
+### 2.0.0 – Sitecore 10.5
+
+Sitecore 10.5 reworked schema population for Solr 10, so 2.0.0 no longer carries its own copy of the Sitecore schema.
+`PopulateSolrSchemaHelper` derives from Sitecore's
+`Sitecore.ContentSearch.SolrProvider.Pipelines.PopulateSolrSchema.SchemaPopulateHelper`, which keeps every Sitecore 10.5
+schema change (SortableTextField types, language text field type replacement, built-in language fields), and only adds:
+
+* `*_t_{iso}` dynamic fields for languages under `/sitecore/system/languages` that Sitecore does not already cover
+  (type `text_{iso}` if it exists in the core, otherwise `text_gen_sort`, the same fallback Sitecore uses),
+* the `*_tdts` sortable date dynamic field.
+
+The assembly name, the `SmartSolrSchema.Pipelines.SolrProvider.DefaultPopulateHelperFactory` type and
+`PopulateSolrSchema.config` are unchanged. Sitecore 10.5 uses a configured `IPopulateHelperFactory` unless it is
+Sitecore's own `DefaultPopulateHelperFactory`. `DateTimeSortable.config` additionally maps the `datetimeEnumerable`
+type introduced in 10.5 to `*_tdtm`.
+
+Verified against Solr 10.0.0 with the Sitecore 10.5.0 rev. 014188 assemblies: field types and fields are accepted by the
+Solr Schema API (also when re-populating), the resulting schema equals the Sitecore 10.5 default schema plus the fields
+above, and sorting works on `_name` and on added language fields.
+
+Earlier versions are available in git history (tags/commits before 2.0.0).
 
 ## How to install
 
